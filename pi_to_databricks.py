@@ -1,80 +1,51 @@
-import os
-import time
-from datetime import datetime
+from pathlib import Path
+from databricks.sdk import WorkspaceClient
 
-from plant_monitor import PlantMonitor
-
-
-INTERVAL_SECONDS = 60
-OUTPUT_DIR = "/home/fred/raw plant data"
+LOCAL_DIR = Path("/home/fred/raw plant data")
+REMOTE_DIR = "/Volumes/plant_data/default/plantvolume"
+SENT_LOG = Path("/home/fred/pmon/raspberry_pi/uploaded_files.txt")
 
 
-def get_daily_file_path():
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    return os.path.join(OUTPUT_DIR, f"{date_str}.csv")
+def load_sent_files():
+    if not SENT_LOG.exists():
+        return set()
+    return set(line.strip() for line in SENT_LOG.read_text().splitlines() if line.strip())
 
 
-def ensure_output_dir():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-
-def open_daily_file():
-    file_path = get_daily_file_path()
-    file_exists = os.path.exists(file_path)
-
-    f = open(file_path, "a", buffering=1)
-    if not file_exists or os.path.getsize(file_path) == 0:
-        f.write("time(s),wetness,temp(C),humidity(%),timestamp\n")
-
-    return f, file_path
+def mark_as_sent(filename):
+    with SENT_LOG.open("a") as f:
+        f.write(filename + "\n")
 
 
 def main():
-    ensure_output_dir()
+    sent_files = load_sent_files()
+    csv_files = sorted(LOCAL_DIR.glob("*.csv"))
 
-    pm = PlantMonitor()
-    start_time = time.monotonic()
-    next_sample_time = start_time
-    current_date = datetime.now().strftime("%Y-%m-%d")
-    f, file_path = open_daily_file()
+    if not csv_files:
+        print("No CSV files found.")
+        return
 
-    print(f"Logging started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"Writing to: {file_path}")
-    print("Press CTRL+C to end logging")
+    w = WorkspaceClient()
+    uploaded_count = 0
 
-    try:
-        while True:
-            now = datetime.now()
-            today = now.strftime("%Y-%m-%d")
+    for file_path in csv_files:
+        filename = file_path.name
 
-            if today != current_date:
-                f.close()
-                current_date = today
-                f, file_path = open_daily_file()
-                print(f"Switched to new file: {file_path}")
+        if filename in sent_files:
+            print(f"Skipping already uploaded file: {filename}")
+            continue
 
-            elapsed_time = int(time.monotonic() - start_time)
-            wetness = pm.get_wetness()
-            temp_c = pm.get_temp()
-            humidity = int(pm.get_humidity())
-            timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        remote_file = f"{REMOTE_DIR}/{filename}"
 
-            line = f"{elapsed_time},{wetness},{temp_c},{humidity},{timestamp}\n"
-            f.write(line)
-            print(line.strip())
+        try:
+            w.files.upload_from(remote_file, str(file_path), overwrite=True)
+            mark_as_sent(filename)
+            print(f"Uploaded: {filename}")
+            uploaded_count += 1
+        except Exception as e:
+            print(f"Failed to upload {filename}: {e}")
 
-            next_sample_time += INTERVAL_SECONDS
-            sleep_time = next_sample_time - time.monotonic()
-
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-            else:
-                next_sample_time = time.monotonic()
-
-    except KeyboardInterrupt:
-        f.close()
-        print(f"\nLogging ended: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("File closed successfully.")
+    print(f"Done. Uploaded {uploaded_count} new file(s).")
 
 
 if __name__ == "__main__":
